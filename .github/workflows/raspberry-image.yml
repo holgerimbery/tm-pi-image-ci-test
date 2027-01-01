@@ -1,0 +1,68 @@
+# EXPERIMENTAL: builds the Raspberry Pi appliance image (.img.xz) as a
+# GitHub Release asset alongside the Docker image publishing (which is
+# untouched by this workflow). The image ships unprovisioned: first boot on
+# the device runs advanced/raspberry/scripts/first-boot.sh, which generates
+# credentials, detects the LAN address and installs the CA certificate.
+#
+# Settled decisions: GitHub-hosted QEMU aarch64 route (no self-hosted ARM
+# hardware); unprovisioned release images; repository content pinned to the
+# release tag. Known limitations are documented in
+# advanced/raspberry/README.md ("Experimental Raspberry Pi image").
+name: Raspberry Pi image (EXPERIMENTAL)
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Release tag or branch used for the artifact name
+        required: true
+
+permissions:
+  contents: write
+
+env:
+  REF: ${{ github.event.release.tag_name || inputs.ref }}
+  # Pinned Raspberry Pi OS Lite arm64 base image (Debian trixie); bump the
+  # pin deliberately and keep the recipe comments in sync.
+  OS_IMAGE_URL: https://downloads.raspberrypi.com/raspios_lite_arm64/images/raspios_lite_arm64-2026-12-24/2026-12-24-raspios-trixie-arm64-lite.img.xz
+
+jobs:
+  build-image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.REF }}
+
+      - name: Install QEMU aarch64 tooling
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-aarch64 qemu-utils xz-utils
+
+      - name: Build the appliance image in QEMU
+        env:
+          OS_IMAGE_URL: ${{ env.OS_IMAGE_URL }}
+          OUT_DIR: ${{ github.workspace }}/out
+          REF: ${{ env.REF }}
+        run: bash advanced/raspberry/ci/build-image.sh
+
+      - name: Keep the validation artifact (workflow_dispatch runs)
+        if: github.event_name != 'release'
+        uses: actions/upload-artifact@v4
+        with:
+          name: tasmotamatter-raspberry-experimental
+          path: out/*.img.xz
+          if-no-files-found: error
+
+      - name: Attach the image to the release
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload "$REF" "out/tasmotamatter-raspberry-experimental-$REF.img.xz" --clobber
+
+# Documented alternative (not chosen): build on a real Raspberry Pi with a
+# self-hosted ARM runner — most faithful to the device path, but requires
+# self-hosted hardware and SD/eMMC flashing automation.

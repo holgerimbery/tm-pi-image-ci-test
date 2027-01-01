@@ -1,0 +1,13 @@
+[Unit]
+Description=TasmotaMatter Raspberry Pi appliance first-boot provisioning
+Wants=network-online.target
+After=network-online.target
+ConditionPathExists=!/opt/tasmotamatter/.provisioned
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/tasmotamatter/raspberry/scripts/first-boot.sh
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

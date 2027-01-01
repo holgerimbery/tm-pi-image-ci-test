@@ -1,0 +1,6 @@
+[Unit]
+Description=Update the TasmotaMatter application image weekly
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/tasmotamatter/update.sh

@@ -1,0 +1,39 @@
+<xml xmlns="http://www.w3.org/1999/xhtml">
+  <!--
+    TasmotaMatter Raspberry Pi appliance recipe for PiBakery 4.
+
+    Base OS: select "Raspberry Pi OS Lite (64-bit)" when creating the recipe
+    in PiBakery. Open this file in PiBakery (File > Open) to review or extend
+    it. All blocks run ON the Raspberry Pi at first boot, as root.
+
+    The recipe deliberately does not touch cloud-init, /boot/firmware/user-data
+    or the PiBakery/Imager user-provisioning mechanism: hostname, username,
+    password, Wi-Fi and SSH settings configured with Raspberry Pi Imager (or
+    the pi user files created by this recipe's base image) keep working.
+
+    The git clone is pinned to the tagged release that matches the Docker
+    image version (currently v0.5.0; bump both together on each release).
+    Development option: change the branch pin v0.5.0 in the clone command
+    below to main for unpinned builds from the default branch.
+  -->
+  <block type="onfirstboot" id="onfirstboot" x="40" y="40">
+    <next>
+      <block type="runcommand" id="tm-install-packages">
+        <field name="1">apt-get update &amp;&amp; DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git docker.io docker-compose-v2 ca-certificates</field>
+        <field name="2">root</field>
+        <next>
+          <block type="runcommand" id="tm-fetch-repo">
+            <field name="1">rm -rf /opt/tasmotamatter-src &amp;&amp; git clone --depth 1 --branch v0.5.0 https://github.com/holgerimbery/TasmotaMatter.git /opt/tasmotamatter-src</field>
+            <field name="2">root</field>
+            <next>
+              <block type="runcommand" id="tm-enable-firstboot">
+                <field name="1">mkdir -p /usr/local/lib/tasmotamatter &amp;&amp; cp -r /opt/tasmotamatter-src/advanced/raspberry /usr/local/lib/tasmotamatter/raspberry &amp;&amp; install -m 0644 /usr/local/lib/tasmotamatter/raspberry/scripts/tasmotamatter-firstboot.service /etc/systemd/system/ &amp;&amp; systemctl daemon-reload &amp;&amp; systemctl enable --now tasmotamatter-firstboot.service</field>
+                <field name="2">root</field>
+              </block>
+            </next>
+          </block>
+        </next>
+      </block>
+    </next>
+  </block>
+</xml>
