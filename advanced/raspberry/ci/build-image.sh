@@ -89,7 +89,9 @@ sudo mount "${LOOP}p2" "$ROOTMNT"
 # kernel8.img we extracted (embedded "Linux version ..." string), then collect
 # the virtio modules (virtio*.ko under drivers/virtio, virtio_blk.ko under
 # drivers/block).
-has_virtio_mmio() { sudo find "$ROOTMNT/lib/modules/$1" -name 'virtio_mmio.ko*' 2>/dev/null | grep -q .; }
+# find -L: the rootfs is usr-merged (lib is a symlink), and find does not
+# follow symlinked path components by default.
+has_virtio_mmio() { sudo find -L "$ROOTMNT/lib/modules/$1" -name 'virtio_mmio.ko*' 2>/dev/null | grep -q .; }
 KVER=$(strings -a "$WORK/kernel.img" 2>/dev/null | grep -m1 -oE 'Linux version [0-9][^ ]*' | awk '{print $3}' || true)
 if [ -z "$KVER" ] || [ ! -d "$ROOTMNT/lib/modules/$KVER" ] || ! has_virtio_mmio "$KVER"; then
     # Fall back to the flavor directory that actually ships virtio_mmio.
@@ -100,9 +102,9 @@ fi
 [ -n "$KVER" ] || { ls -la "$ROOTMNT" 2>&1; fail "no modules directory in the rootfs"; }
 echo "Using modules for kernel $KVER"
 MODROOT="$ROOTMNT/lib/modules/$KVER"
-sudo find "$MODROOT" -name 'virtio*.ko*' -exec cp -a {} "$INITD/modules/" \; 2>/dev/null || true
+sudo find -L "$MODROOT" -name 'virtio*.ko*' -exec cp -a {} "$INITD/modules/" \; 2>/dev/null || true
 ls "$INITD"/modules/ | grep -q 'virtio_mmio' || {
-    echo "virtio files in tree:"; sudo find "$MODROOT" -name 'virtio*' 2>&1 | head -n 20 || true
+    echo "virtio files in tree:"; sudo find -L "$MODROOT" -name 'virtio*' 2>&1 | head -n 20 || true
     fail "kernel $KVER has no virtio_mmio module"
 }
 ls "$INITD"/modules/ | grep -q 'virtio_blk' || fail "kernel $KVER has no virtio_blk module"
