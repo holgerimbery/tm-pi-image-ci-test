@@ -94,7 +94,11 @@ if [ -z "$KVER" ] || [ ! -d "$ROOTMNT/lib/modules/$KVER" ]; then
         [ -d "$ROOTMNT/lib/modules/$d/kernel/drivers/virtio" ] && KVER="$d" && break
     done
 fi
-[ -n "$KVER" ] || fail "no usable modules directory in the rootfs"
+if [ -z "$KVER" ]; then
+    echo "rootfs listing:"; ls -la "$ROOTMNT" 2>&1 || true
+    echo "partition table:"; sudo fdisk -l "$DISK" 2>&1 || true
+    fail "no usable modules directory in the rootfs"
+fi
 [ -d "$ROOTMNT/lib/modules/$KVER/kernel/drivers/virtio" ] || fail "kernel $KVER has no virtio drivers"
 echo "Using modules for kernel $KVER"
 sudo cp -a "$ROOTMNT/lib/modules/$KVER/kernel/drivers/virtio/." "$INITD/modules/"
