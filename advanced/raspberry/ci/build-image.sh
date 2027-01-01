@@ -25,6 +25,7 @@ WORK="$PWD/work"
 mkdir -p "$WORK" "$OUT_DIR"
 DISK="$WORK/disk.img"
 SERIAL="$WORK/serial.log"
+MNT="$WORK/mnt"
 
 fail() {
     echo "::error:: $*"
@@ -46,20 +47,33 @@ echo "== Simulate Raspberry Pi Imager user provisioning =="
 # Same mechanism Imager uses: userconf.txt (user:hash) + ssh stub on the boot
 # partition. These are removed again during cleanup; the shipped image has
 # neither, exactly like an official OS image.
+mount_p1() {
+    sudo mount -o rw "${LOOP}p1" "$MNT" || { ls -l "${LOOP}"* 2>&1; sudo fdisk -l "$DISK" 2>&1; fail "cannot mount boot partition ${LOOP}p1"; }
+}
+umount_p1() {
+    sync
+    sudo umount "$MNT" || sudo umount -l "$MNT" || fail "cannot unmount $MNT"
+}
+
 LOOP=$(sudo losetup -Pf --show "$DISK")
-sudo mount "${LOOP}p1" /mnt
-BOOT=/mnt
+[ -n "$LOOP" ] || fail "losetup returned no device"
+# The kernel scans partitions asynchronously; give the p* nodes a moment.
+for _ in $(seq 1 20); do [ -e "${LOOP}p1" ] && break; sleep 0.5; done
+[ -e "${LOOP}p1" ] || fail "no p1 partition node for $LOOP (fdisk: $(sudo fdisk -l "$DISK" 2>&1 | tr '\n' ' '))"
+
+mkdir -p "$MNT"
+mount_p1
+BOOT="$MNT"
 sudo bash -c "echo '$VM_USER:$(openssl passwd -6 "$VM_PASSWORD")' > '$BOOT/userconf.txt'"
 sudo touch "$BOOT/ssh"
-sync
-sudo umount /mnt
+umount_p1
 
 echo "== Extract the arm64 kernel from the boot partition =="
-sudo mount "${LOOP}p1" /mnt
-KERNEL=$(ls /mnt/kernel8.img /mnt/kernel_8.img /mnt/Image 2>/dev/null | head -n1 || true)
+mount_p1
+KERNEL=$(ls "$MNT"/kernel8.img "$MNT"/kernel_8.img "$MNT"/Image 2>/dev/null | head -n1 || true)
 [ -n "$KERNEL" ] || fail "no arm64 kernel found on the boot partition"
 cp "$KERNEL" "$WORK/kernel.img"
-sudo umount /mnt
+umount_p1
 
 echo "== Boot in QEMU and wait for SSH =="
 QEMU=(qemu-system-aarch64 -machine virt -cpu cortex-a72 -smp 4 -m 4G -accel tcg
@@ -143,14 +157,13 @@ trap - EXIT
 echo "== Remove the simulated Imager provisioning from the boot partition =="
 sudo losetup -d "$LOOP" || true
 LOOP=$(sudo losetup -Pf --show "$DISK")
-sudo mount "${LOOP}p1" /mnt
-sudo rm -f /mnt/userconf.txt /mnt/ssh
+mount_p1
+sudo rm -f "$MNT/userconf.txt" "$MNT/ssh"
+umount_p1
+sudo mount "${LOOP}p2" "$MNT"
+sudo truncate -s 0 "$MNT/etc/machine-id"   # host-side safety net
 sync
-sudo umount /mnt
-sudo mount "${LOOP}p2" /mnt
-sudo truncate -s 0 /mnt/etc/machine-id   # host-side safety net
-sync
-sudo umount /mnt
+sudo umount "$MNT"
 sudo losetup -d "$LOOP"
 
 echo "== Compress the final image =="
