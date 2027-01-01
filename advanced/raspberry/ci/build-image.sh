@@ -99,7 +99,18 @@ if [ -z "$KVER" ] || [ ! -d "$ROOTMNT/lib/modules/$KVER" ] || ! has_virtio_mmio 
         if has_virtio_mmio "$d"; then KVER="$d"; break; fi
     done
 fi
-[ -n "$KVER" ] || { ls -la "$ROOTMNT" 2>&1; fail "no modules directory in the rootfs"; }
+if [ -z "$KVER" ]; then
+    echo "== DIAGNOSTICS =="
+    echo "lib/modules listing:"; ls -la "$ROOTMNT/lib/modules/" 2>&1 || true
+    echo "kernel module dirs:"; ls "$ROOTMNT/lib/modules/" 2>&1 || true
+    echo "virtio files anywhere under lib/modules:"; sudo find -L "$ROOTMNT/lib/modules" -name '*virtio*' 2>/dev/null | head -n 30 || true
+    echo "total .ko files:"; sudo find -L "$ROOTMNT/lib/modules" -name '*.ko*' 2>/dev/null | wc -l || true
+    echo "boot dir:"; ls "$ROOTMNT/boot/" 2>&1 || true
+    for cfg in $(sudo find -L "$ROOTMNT/lib/modules" -maxdepth 2 -name config 2>/dev/null) $(ls "$ROOTMNT"/boot/config-* 2>/dev/null); do
+        [ -f "$cfg" ] && { echo "== config: $cfg =="; sudo grep -E 'VIRTIO|NVME|PCI_HOST|BLK_DEV_|MMC' "$cfg" 2>/dev/null | head -n 40; }
+    done
+    fail "no usable modules directory in the rootfs"
+fi
 echo "Using modules for kernel $KVER"
 MODROOT="$ROOTMNT/lib/modules/$KVER"
 sudo find -L "$MODROOT" -name 'virtio*.ko*' -exec cp -a {} "$INITD/modules/" \; 2>/dev/null || true
