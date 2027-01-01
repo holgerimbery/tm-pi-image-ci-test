@@ -26,7 +26,6 @@ mkdir -p "$WORK" "$OUT_DIR"
 DISK="$WORK/disk.img"
 SERIAL="$WORK/serial.log"
 MNT="$WORK/mnt"
-INITD="$WORK/initrd"
 
 fail() {
     echo "::error:: $*"
@@ -76,95 +75,55 @@ KERNEL=$(ls "$MNT"/kernel8.img "$MNT"/kernel_8.img "$MNT"/Image 2>/dev/null | he
 cp "$KERNEL" "$WORK/kernel.img"
 umount_p1
 
-# The Raspberry Pi kernel ships without a PCI host-bridge driver for QEMU's
-# virt machine, so NVMe/PCI-virtio devices never appear. The kernel does carry
-# virtio_mmio/virtio_blk/virtio_net as modules though, so we boot with a tiny
-# initramfs that loads them and mounts the root over the MMIO transport.
-# (QEMU-side we therefore use virtio-*-device, not the PCI variants.)
-echo "== Build a minimal initramfs with the virtio modules =="
+# The Raspberry Pi OS kernel targets real hardware: it has no PCI host-bridge
+# driver for QEMU's virt machine and no virtio drivers at all, so neither NVMe
+# nor virtio disk/network would be usable. To boot and verify the image in CI
+# we therefore cross-compile a QEMU-only kernel from the same source with the
+# virtio stack built in, and install its modules inside the running VM only.
+# The shipped image keeps its original boot partition and modules untouched;
+# the cleanup step removes the CI kernel's module directory again.
+LINUX_REF="${LINUX_REF:-rpi-6.18.y}"
+echo "== Cross-compile a QEMU boot kernel (ref: $LINUX_REF) =="
 ROOTMNT="$WORK/rootfs"
-mkdir -p "$ROOTMNT" "$INITD" "$INITD/modules"
+mkdir -p "$ROOTMNT"
 sudo mount "${LOOP}p2" "$ROOTMNT"
-# The image may carry several kernel flavors; pick the one matching the
-# kernel8.img we extracted (embedded "Linux version ..." string), then collect
-# the virtio modules (virtio*.ko under drivers/virtio, virtio_blk.ko under
-# drivers/block).
-# find -L: the rootfs is usr-merged (lib is a symlink), and find does not
-# follow symlinked path components by default.
-has_virtio_mmio() { sudo find -L "$ROOTMNT/lib/modules/$1" -name 'virtio_mmio.ko*' 2>/dev/null | grep -q .; }
-KVER=$(strings -a "$WORK/kernel.img" 2>/dev/null | grep -m1 -oE 'Linux version [0-9][^ ]*' | awk '{print $3}' || true)
-if [ -z "$KVER" ] || [ ! -d "$ROOTMNT/lib/modules/$KVER" ] || ! has_virtio_mmio "$KVER"; then
-    # Fall back to the flavor directory that actually ships virtio_mmio.
-    for d in $(ls "$ROOTMNT/lib/modules"); do
-        if has_virtio_mmio "$d"; then KVER="$d"; break; fi
-    done
-fi
-if [ -z "$KVER" ]; then
-    echo "== DIAGNOSTICS =="
-    echo "lib/modules listing:"; ls -la "$ROOTMNT/lib/modules/" 2>&1 || true
-    echo "kernel module dirs:"; ls "$ROOTMNT/lib/modules/" 2>&1 || true
-    echo "virtio files anywhere under lib/modules:"; sudo find -L "$ROOTMNT/lib/modules" -name '*virtio*' 2>/dev/null | head -n 30 || true
-    echo "total .ko files:"; sudo find -L "$ROOTMNT/lib/modules" -name '*.ko*' 2>/dev/null | wc -l || true
-    echo "boot dir:"; ls "$ROOTMNT/boot/" 2>&1 || true
-    for cfg in $(sudo find -L "$ROOTMNT/lib/modules" -maxdepth 2 -name config 2>/dev/null) $(ls "$ROOTMNT"/boot/config-* 2>/dev/null); do
-        [ -f "$cfg" ] && { echo "== config: $cfg =="; sudo grep -E 'VIRTIO|NVME|PCI_HOST|BLK_DEV_|MMC' "$cfg" 2>/dev/null | head -n 40; }
-    done
-    fail "no usable modules directory in the rootfs"
-fi
-echo "Using modules for kernel $KVER"
-MODROOT="$ROOTMNT/lib/modules/$KVER"
-sudo find -L "$MODROOT" -name 'virtio*.ko*' -exec cp -a {} "$INITD/modules/" \; 2>/dev/null || true
-ls "$INITD"/modules/ | grep -q 'virtio_mmio' || {
-    echo "virtio files in tree:"; sudo find -L "$MODROOT" -name 'virtio*' 2>&1 | head -n 20 || true
-    fail "kernel $KVER has no virtio_mmio module"
-}
-ls "$INITD"/modules/ | grep -q 'virtio_blk' || fail "kernel $KVER has no virtio_blk module"
-# The kernel cannot load zstd-compressed .ko from the initramfs; unpack them here.
-for z in "$INITD"/modules/*.ko.zst; do [ -e "$z" ] && zstd -qdf "$z"; done
-ls "$INITD"/modules/ | grep -q 'virtio_blk' || fail "virtio_blk module missing for $KVER"
-sudo chown -R "$(id -u):$(id -g)" "$INITD"
-# busybox-static installs /bin/busybox.
-[ -x /bin/busybox ] || fail "busybox-static not installed"
-mkdir -p "$INITD/bin"
-sudo cp /bin/busybox "$INITD/bin/busybox"
-sudo chown -R "$(id -u):$(id -g)" "$INITD/bin"
-chmod +x "$INITD/bin/busybox"
-cat > "$INITD/init" <<'INIT'
-#!/bin/busybox sh
-exec /bin/busybox sh -c '
-    /bin/busybox --install -s / 2>/dev/null || true
-    mount -t proc proc /proc
-    mount -t sysfs sysfs /sys
-    mount -t devtmpfs devtmpfs /dev 2>/dev/null || mdev -s
-    # Bring up the MMIO virtio bus and block device (a few attempts: devices
-    # may appear after the driver is loaded).
-    i=0
-    while [ $i -lt 30 ]; do
-        for m in /modules/*.ko; do insmod "$m" 2>/dev/null || true; done
-        [ -e /dev/vda ] && break
-        sleep 1
-        i=$((i+1))
-    done
-    if [ ! -e /dev/vda ]; then
-        echo "initramfs: /dev/vda never appeared" > /dev/console
-        sleep 3600
-        exit 1
-    fi
-    mkdir -p /newroot
-    mount -t ext4 /dev/vda2 /newroot || mount /dev/vda2 /newroot
-    mount --move /proc /newroot/proc
-    mount --move /sys /newroot/sys
-    mount --move /dev /newroot/dev
-    exec switch_root /newroot /sbin/init
-'
-INIT
-chmod +x "$INITD/init"
-( cd "$INITD" && find . | cpio -o -H newc --quiet | gzip -9 > "$WORK/initrd.img" )
+
+# Base the custom kernel on the shipped config (kernel8.img is the rpi-v8
+# flavor; fall back to any config-* shipped on the rootfs).
+SHIPPED_CONFIG=$(ls "$ROOTMNT"/boot/config-*v8 2>/dev/null | head -n1 || true)
+[ -n "$SHIPPED_CONFIG" ] || SHIPPED_CONFIG=$(ls "$ROOTMNT"/boot/config-* 2>/dev/null | head -n1 || true)
+[ -n "$SHIPPED_CONFIG" ] || fail "no kernel config found in the rootfs"
+echo "Base config: $SHIPPED_CONFIG"
+
+SRC="$WORK/linux"
+git clone --quiet --depth 1 --branch "$LINUX_REF" https://github.com/raspberrypi/linux "$SRC"
+cp "$SHIPPED_CONFIG" "$SRC/.config"
+KCFG() { "$SRC/scripts/config" --file "$SRC/.config" "$@"; }
+# QEMU virt needs the MMIO virtio stack built in (root disk + network with no
+# module dependencies at boot) plus the generic PCI host bridge for good measure.
+for opt in PCI_HOST_GENERIC VIRTIO VIRTIO_MMIO VIRTIO_BLK VIRTIO_NET VIRTIO_PCI VIRTIO_CONSOLE; do
+    KCFG --enable "$opt" 2>/dev/null || true
+done
+# Trim debug info to keep the CI build fast.
+for opt in DEBUG_INFO DEBUG_INFO_NONE DEBUG_INFO_DWARF4 DEBUG_INFO_DWARF5 DEBUG_INFO_SPLIT GDB_SCRIPTS DEBUG_INFO_BTF; do
+    KCFG --disable "$opt" 2>/dev/null || true
+done
+make -C "$SRC" ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig >/dev/null
+make -C "$SRC" ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -j"$(nproc)" Image modules
+KVER=$(make -C "$SRC" ARCH=arm64 kernelversion)
+echo "Custom kernel release: $KVER"
+
+# Stage the modules for transfer into the VM (installed under /lib/modules there,
+# keyed by the custom release, so the shipped module trees stay untouched).
+MODSTAGE="$WORK/modstage"
+make -C "$SRC" ARCH=arm64 INSTALL_MOD_PATH="$MODSTAGE" modules_install >/dev/null
+tar -C "$MODSTAGE" -czf "$WORK/modules.tar.gz" lib
+rm -rf "$MODSTAGE"
 sudo umount "$ROOTMNT"
 
 echo "== Boot in QEMU and wait for SSH =="
 QEMU=(qemu-system-aarch64 -machine virt -cpu cortex-a72 -smp 4 -m 4G -accel tcg
-      -kernel "$WORK/kernel.img" -initrd "$WORK/initrd.img"
+      -kernel "$SRC/arch/arm64/boot/Image"
       -append "console=ttyAMA0,115200 root=/dev/vda2 rw earlycon"
       -drive "file=$DISK,format=raw,if=none,id=disk" -device virtio-blk-device,drive=disk
       -netdev "user,id=net,hostfwd=tcp:127.0.0.1:2222-:22" -device virtio-net-device,netdev=net
@@ -180,6 +139,10 @@ for _ in $(seq 1 120); do   # up to 30 minutes
 done
 $SSH "$VM_USER@127.0.0.1" true 2>/dev/null || fail "SSH did not come up in time"
 echo "SSH is up."
+
+echo "== Install the CI kernel's modules in the VM =="
+$SCP "$WORK/modules.tar.gz" "$VM_USER@127.0.0.1:/tmp/" >/dev/null
+$SSH "$VM_USER@127.0.0.1" "sudo tar -xzf /tmp/modules.tar.gz -C / && sudo depmod '$KVER' && rm -f /tmp/modules.tar.gz"
 
 echo "== Run the real first-boot provisioning on the device =="
 $SCP -r "$PWD/advanced/raspberry" "$VM_USER@127.0.0.1:/tmp/raspberry" >/dev/null
@@ -235,6 +198,9 @@ find /root /home -name '.*history' -delete 2>/dev/null || true
 rm -rf /var/log/journal
 systemctl daemon-reload
 CLEANUP
+# Remove the CI kernel's module tree so the shipped image only contains the
+# original Raspberry Pi OS modules (the custom kernel itself lives on the host).
+$SSH "$VM_USER@127.0.0.1" "sudo rm -rf /usr/lib/modules/$KVER /lib/modules/$KVER" 2>/dev/null || true
 $SSH "$VM_USER@127.0.0.1" "sudo poweroff" 2>/dev/null || true
 for _ in $(seq 1 60); do kill -0 "$QEMU_PID" 2>/dev/null || break; sleep 5; done
 kill "$QEMU_PID" 2>/dev/null || true
