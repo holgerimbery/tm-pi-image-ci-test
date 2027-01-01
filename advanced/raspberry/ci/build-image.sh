@@ -86,22 +86,23 @@ ROOTMNT="$WORK/rootfs"
 mkdir -p "$ROOTMNT" "$INITD" "$INITD/modules"
 sudo mount "${LOOP}p2" "$ROOTMNT"
 # The image may carry several kernel flavors; pick the one matching the
-# kernel8.img we extracted (embedded "Linux version ..." string).
+# kernel8.img we extracted (embedded "Linux version ..." string), then collect
+# the virtio modules (virtio*.ko under drivers/virtio, virtio_blk.ko under
+# drivers/block).
 KVER=$(strings "$WORK/kernel.img" | sed -n 's/^Linux version \([^ ]*\) .*/\1/p' | head -n1 || true)
 if [ -z "$KVER" ] || [ ! -d "$ROOTMNT/lib/modules/$KVER" ]; then
-    # Fall back to any modules directory that ships virtio drivers.
-    for d in $(ls "$ROOTMNT/lib/modules"); do
-        [ -d "$ROOTMNT/lib/modules/$d/kernel/drivers/virtio" ] && KVER="$d" && break
-    done
+    KVER=$(ls "$ROOTMNT/lib/modules" | head -n1)
 fi
-if [ -z "$KVER" ]; then
-    echo "rootfs listing:"; ls -la "$ROOTMNT" 2>&1 || true
-    echo "partition table:"; sudo fdisk -l "$DISK" 2>&1 || true
-    fail "no usable modules directory in the rootfs"
-fi
-[ -d "$ROOTMNT/lib/modules/$KVER/kernel/drivers/virtio" ] || fail "kernel $KVER has no virtio drivers"
+[ -n "$KVER" ] || { ls -la "$ROOTMNT" 2>&1; fail "no modules directory in the rootfs"; }
 echo "Using modules for kernel $KVER"
-sudo cp -a "$ROOTMNT/lib/modules/$KVER/kernel/drivers/virtio/." "$INITD/modules/"
+MODROOT="$ROOTMNT/lib/modules/$KVER"
+sudo cp -a "$MODROOT"/kernel/drivers/virtio/. "$INITD/modules/" 2>/dev/null || true
+sudo cp -a "$MODROOT"/kernel/drivers/block/virtio_blk* "$INITD/modules/" 2>/dev/null || true
+ls "$INITD"/modules/ | grep -q 'virtio_mmio' || {
+    echo "modules tree:"; sudo find "$MODROOT" -name 'virtio*' 2>&1 | head -n 20 || true
+    fail "kernel $KVER has no virtio_mmio module"
+}
+ls "$INITD"/modules/ | grep -q 'virtio_blk' || fail "kernel $KVER has no virtio_blk module"
 # The kernel cannot load zstd-compressed .ko from the initramfs; unpack them here.
 for z in "$INITD"/modules/*.ko.zst; do [ -e "$z" ] && zstd -qdf "$z"; done
 ls "$INITD"/modules/ | grep -q 'virtio_blk' || fail "virtio_blk module missing for $KVER"
