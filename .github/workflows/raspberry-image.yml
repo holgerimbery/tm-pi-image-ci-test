@@ -40,7 +40,8 @@ jobs:
         run: |
           sudo apt-get update
           # qemu-system-aarch64 is a virtual package on current Ubuntu; qemu-system-arm provides the aarch64 'virt' machine.
-          sudo apt-get install -y qemu-system-arm qemu-utils xz-utils
+          # busybox-static/cpio/zstd are used to build the tiny boot initramfs in build-image.sh.
+          sudo apt-get install -y qemu-system-arm qemu-utils xz-utils busybox-static cpio zstd gzip
 
       - name: Build the appliance image in QEMU
         env:

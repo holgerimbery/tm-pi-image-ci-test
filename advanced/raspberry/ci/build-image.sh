@@ -26,6 +26,7 @@ mkdir -p "$WORK" "$OUT_DIR"
 DISK="$WORK/disk.img"
 SERIAL="$WORK/serial.log"
 MNT="$WORK/mnt"
+INITD="$WORK/initrd"
 
 fail() {
     echo "::error:: $*"
@@ -75,12 +76,68 @@ KERNEL=$(ls "$MNT"/kernel8.img "$MNT"/kernel_8.img "$MNT"/Image 2>/dev/null | he
 cp "$KERNEL" "$WORK/kernel.img"
 umount_p1
 
+# The Raspberry Pi kernel ships without a PCI host-bridge driver for QEMU's
+# virt machine, so NVMe/PCI-virtio devices never appear. The kernel does carry
+# virtio_mmio/virtio_blk/virtio_net as modules though, so we boot with a tiny
+# initramfs that loads them and mounts the root over the MMIO transport.
+# (QEMU-side we therefore use virtio-*-device, not the PCI variants.)
+echo "== Build a minimal initramfs with the virtio modules =="
+ROOTMNT="$WORK/rootfs"
+mkdir -p "$ROOTMNT" "$INITD" "$INITD/modules"
+sudo mount "${LOOP}p2" "$ROOTMNT"
+KVER=$(ls "$ROOTMNT/lib/modules" | head -n1)
+[ -n "$KVER" ] || fail "no modules directory in the rootfs"
+[ -d "$ROOTMNT/lib/modules/$KVER/kernel/drivers/virtio" ] || fail "kernel $KVER has no virtio drivers"
+sudo cp -a "$ROOTMNT/lib/modules/$KVER/kernel/drivers/virtio/." "$INITD/modules/"
+# The kernel cannot load zstd-compressed .ko from the initramfs; unpack them here.
+for z in "$INITD"/modules/*.ko.zst; do [ -e "$z" ] && zstd -qdf "$z"; done
+ls "$INITD"/modules/ | grep -q 'virtio_blk' || fail "virtio_blk module missing for $KVER"
+sudo chown -R "$(id -u):$(id -g)" "$INITD"
+# busybox-static installs /bin/busybox.
+[ -x /bin/busybox ] || fail "busybox-static not installed"
+mkdir -p "$INITD/bin"
+sudo cp /bin/busybox "$INITD/bin/busybox"
+sudo chown -R "$(id -u):$(id -g)" "$INITD/bin"
+chmod +x "$INITD/bin/busybox"
+cat > "$INITD/init" <<'INIT'
+#!/bin/busybox sh
+exec /bin/busybox sh -c '
+    /bin/busybox --install -s / 2>/dev/null || true
+    mount -t proc proc /proc
+    mount -t sysfs sysfs /sys
+    mount -t devtmpfs devtmpfs /dev 2>/dev/null || mdev -s
+    # Bring up the MMIO virtio bus and block device (a few attempts: devices
+    # may appear after the driver is loaded).
+    i=0
+    while [ $i -lt 30 ]; do
+        for m in /modules/*.ko; do insmod "$m" 2>/dev/null || true; done
+        [ -e /dev/vda ] && break
+        sleep 1
+        i=$((i+1))
+    done
+    if [ ! -e /dev/vda ]; then
+        echo "initramfs: /dev/vda never appeared" > /dev/console
+        sleep 3600
+        exit 1
+    fi
+    mkdir -p /newroot
+    mount -t ext4 /dev/vda2 /newroot || mount /dev/vda2 /newroot
+    mount --move /proc /newroot/proc
+    mount --move /sys /newroot/sys
+    mount --move /dev /newroot/dev
+    exec switch_root /newroot /sbin/init
+'
+INIT
+chmod +x "$INITD/init"
+( cd "$INITD" && find . | cpio -o -H newc --quiet | gzip -9 > "$WORK/initrd.img" )
+sudo umount "$ROOTMNT"
+
 echo "== Boot in QEMU and wait for SSH =="
 QEMU=(qemu-system-aarch64 -machine virt -cpu cortex-a72 -smp 4 -m 4G -accel tcg
-      -kernel "$WORK/kernel.img"
-      -append "console=ttyAMA0,115200 root=/dev/nvme0n1p2 rw earlycon"
-      -drive "file=$DISK,format=raw,if=none,id=disk" -device nvme,drive=disk,serial=tm01
-      -netdev "user,id=net,hostfwd=tcp:127.0.0.1:2222-:22" -device virtio-net-pci,netdev=net
+      -kernel "$WORK/kernel.img" -initrd "$WORK/initrd.img"
+      -append "console=ttyAMA0,115200 root=/dev/vda2 rw earlycon"
+      -drive "file=$DISK,format=raw,if=none,id=disk" -device virtio-blk-device,drive=disk
+      -netdev "user,id=net,hostfwd=tcp:127.0.0.1:2222-:22" -device virtio-net-device,netdev=net
       -display none -serial "file:$SERIAL" -no-reboot -pidfile "$WORK/qemu.pid")
 "${QEMU[@]}" &
 QEMU_PID=$!
