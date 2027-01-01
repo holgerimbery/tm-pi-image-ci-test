@@ -85,9 +85,18 @@ echo "== Build a minimal initramfs with the virtio modules =="
 ROOTMNT="$WORK/rootfs"
 mkdir -p "$ROOTMNT" "$INITD" "$INITD/modules"
 sudo mount "${LOOP}p2" "$ROOTMNT"
-KVER=$(ls "$ROOTMNT/lib/modules" | head -n1)
-[ -n "$KVER" ] || fail "no modules directory in the rootfs"
+# The image may carry several kernel flavors; pick the one matching the
+# kernel8.img we extracted (embedded "Linux version ..." string).
+KVER=$(strings "$WORK/kernel.img" | sed -n 's/^Linux version \([^ ]*\) .*/\1/p' | head -n1 || true)
+if [ -z "$KVER" ] || [ ! -d "$ROOTMNT/lib/modules/$KVER" ]; then
+    # Fall back to any modules directory that ships virtio drivers.
+    for d in $(ls "$ROOTMNT/lib/modules"); do
+        [ -d "$ROOTMNT/lib/modules/$d/kernel/drivers/virtio" ] && KVER="$d" && break
+    done
+fi
+[ -n "$KVER" ] || fail "no usable modules directory in the rootfs"
 [ -d "$ROOTMNT/lib/modules/$KVER/kernel/drivers/virtio" ] || fail "kernel $KVER has no virtio drivers"
+echo "Using modules for kernel $KVER"
 sudo cp -a "$ROOTMNT/lib/modules/$KVER/kernel/drivers/virtio/." "$INITD/modules/"
 # The kernel cannot load zstd-compressed .ko from the initramfs; unpack them here.
 for z in "$INITD"/modules/*.ko.zst; do [ -e "$z" ] && zstd -qdf "$z"; done
