@@ -17,7 +17,8 @@ set -euo pipefail
 : "${OUT_DIR:?Set OUT_DIR}"
 REF="${REF:-dev}"
 VM_USER=ciadmin
-VM_PASSWORD=$(tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 24)
+# openssl rand avoids a SIGPIPE broken-pipe failure that `tr ... | head` hits under pipefail.
+VM_PASSWORD=$(openssl rand -hex 12)
 SSH="ssh -p 2222 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10"
 SCP="scp -P 2222 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null"
 WORK="$PWD/work"
