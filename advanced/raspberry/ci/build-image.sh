@@ -133,7 +133,9 @@ for opt in DEBUG_INFO DEBUG_INFO_NONE DEBUG_INFO_DWARF4 DEBUG_INFO_DWARF5 DEBUG_
 done
 make -C "$SRC" ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig >/dev/null
 make -C "$SRC" ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -j"$(nproc)" Image modules
-KVER=$(make -C "$SRC" ARCH=arm64 kernelversion)
+# kernelversion output can carry "make: Entering/Leaving directory" lines; keep just the version.
+KVER=$(make -C "$SRC" ARCH=arm64 kernelversion 2>/dev/null | grep -E '^[0-9]' | tail -n 1)
+[ -n "$KVER" ] || fail "could not determine the custom kernel release"
 echo "Custom kernel release: $KVER"
 
 # Stage the modules for transfer into the VM (installed under /lib/modules there,
@@ -165,7 +167,10 @@ echo "SSH is up."
 
 echo "== Install the CI kernel's modules in the VM =="
 $SCP "$WORK/modules.tar.gz" "$VM_USER@127.0.0.1:/tmp/" >/dev/null
-$SSH "$VM_USER@127.0.0.1" "sudo tar -xzf /tmp/modules.tar.gz -C / && sudo depmod '$KVER' && rm -f /tmp/modules.tar.gz"
+# Extract under /usr on usr-merged rootfs: the tarball's "lib" directory entry
+# would otherwise replace the /lib -> usr/lib symlink and break the dynamic
+# loader (sudo and friends stop executing).
+$SSH "$VM_USER@127.0.0.1" "if [ -L /lib ]; then sudo tar -xzf /tmp/modules.tar.gz -C /usr; else sudo tar -xzf /tmp/modules.tar.gz -C /; fi && sudo depmod '$KVER' && rm -f /tmp/modules.tar.gz"
 
 echo "== Run the real first-boot provisioning on the device =="
 $SCP -r "$PWD/advanced/raspberry" "$VM_USER@127.0.0.1:/tmp/raspberry" >/dev/null
