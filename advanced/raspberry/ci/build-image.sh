@@ -195,6 +195,11 @@ set -e
 mkdir -p /usr/local/lib/tasmotamatter
 cp -r /tmp/raspberry /usr/local/lib/tasmotamatter/raspberry
 install -m 0644 /usr/local/lib/tasmotamatter/raspberry/scripts/tasmotamatter-firstboot.service /etc/systemd/system/
+# The repo may be checked out without exec bits; make the scripts runnable.
+chmod 0755 /usr/local/lib/tasmotamatter/raspberry/scripts/first-boot.sh \
+           /usr/local/lib/tasmotamatter/raspberry/scripts/update.sh \
+           /usr/local/lib/tasmotamatter/raspberry/scripts/pi-helper.py \
+           /usr/local/lib/tasmotamatter/raspberry/scripts/tasmotamatter-credentials
 systemctl daemon-reload
 if ! systemctl enable --now tasmotamatter-firstboot.service; then
     echo "---- first-boot unit failed; dumping logs ----"
