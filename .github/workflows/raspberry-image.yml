@@ -58,6 +58,14 @@ jobs:
           path: out/*.img.xz
           if-no-files-found: error
 
+      - name: Upload QEMU serial log (for debugging)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qemu-serial-log
+          path: ${{ github.workspace }}/work/serial.log
+          if-no-files-found: ignore
+
       - name: Attach the image to the release
         if: github.event_name == 'release'
         env:

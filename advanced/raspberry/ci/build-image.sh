@@ -17,20 +17,24 @@ set -euo pipefail
 : "${OUT_DIR:?Set OUT_DIR}"
 REF="${REF:-dev}"
 VM_USER=ciadmin
-# openssl rand avoids a SIGPIPE broken-pipe failure that `tr ... | head` hits under pipefail.
-VM_PASSWORD=$(openssl rand -hex 12)
-SSH="ssh -p 2222 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10"
-SCP="scp -P 2222 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null"
 WORK="$PWD/work"
 mkdir -p "$WORK" "$OUT_DIR"
+# CI logs into the VM with a generated key (cloud-init installs it on first
+# boot); no password auth, so everything stays non-interactive.
+SSH_KEY="$WORK/ci_key"
+ssh-keygen -q -t ed25519 -N '' -f "$SSH_KEY"
+SSH="ssh -i $SSH_KEY -p 2222 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 -o BatchMode=yes"
+SCP="scp -i $SSH_KEY -P 2222 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null"
 DISK="$WORK/disk.img"
 SERIAL="$WORK/serial.log"
 MNT="$WORK/mnt"
 
 fail() {
     echo "::error:: $*"
+    echo "----- network/disk related serial lines -----"
+    grep -aE 'virtio|end0|eth0|wlan0|LINK|dhcp|DHCP|vda|nvme|mmc' "$SERIAL" 2>/dev/null | tail -n 60 || true
     echo "----- serial log (tail) -----"
-    tail -n 80 "$SERIAL" 2>/dev/null || true
+    tail -n 120 "$SERIAL" 2>/dev/null || true
     exit 1
 }
 
@@ -43,10 +47,12 @@ wget -q "${OS_IMAGE_URL}.sha256" -O "$WORK/$BASE_NAME.sha256"
 xz -dc "$WORK/$BASE_NAME" > "$DISK"
 rm -f "$WORK/$BASE_NAME" "$WORK/$BASE_NAME.sha256"
 
-echo "== Simulate Raspberry Pi Imager user provisioning =="
-# Same mechanism Imager uses: userconf.txt (user:hash) + ssh stub on the boot
-# partition. These are removed again during cleanup; the shipped image has
-# neither, exactly like an official OS image.
+echo "== Simulate Raspberry Pi Imager user provisioning (cloud-init) =="
+# Trixie images are provisioned through cloud-init NoCloud files on the boot
+# partition - the same mechanism Raspberry Pi Imager 2.0 uses. We write
+# user-data/meta-data with an SSH key for the CI user plus an ssh stub for
+# sshswitch.service. Originals (if the image ships placeholders) are backed
+# up and restored during cleanup, so the shipped image stays unprovisioned.
 mount_p1() {
     sudo mount -o rw "${LOOP}p1" "$MNT" || { ls -l "${LOOP}"* 2>&1; sudo fdisk -l "$DISK" 2>&1; fail "cannot mount boot partition ${LOOP}p1"; }
 }
@@ -61,11 +67,28 @@ LOOP=$(sudo losetup -Pf --show "$DISK")
 for _ in $(seq 1 20); do [ -e "${LOOP}p1" ] && break; sleep 0.5; done
 [ -e "${LOOP}p1" ] || fail "no p1 partition node for $LOOP (fdisk: $(sudo fdisk -l "$DISK" 2>&1 | tr '\n' ' '))"
 
-mkdir -p "$MNT"
+mkdir -p "$MNT" "$WORK/bootorig"
 mount_p1
-BOOT="$MNT"
-sudo bash -c "echo '$VM_USER:$(openssl passwd -6 "$VM_PASSWORD")' > '$BOOT/userconf.txt'"
-sudo touch "$BOOT/ssh"
+for f in user-data meta-data network-config; do
+    [ -f "$MNT/$f" ] && cp "$MNT/$f" "$WORK/bootorig/$f"
+done
+SSH_PUB=$(cat "$SSH_KEY.pub")
+cat > "$WORK/user-data" <<EOF
+#cloud-config
+hostname: tasmotamatter
+users:
+  - name: $VM_USER
+    groups: [sudo]
+    shell: /bin/bash
+    sudo: ALL=(ALL) NOPASSWD:ALL
+    ssh_authorized_keys:
+      - $SSH_PUB
+ssh_pwauth: false
+EOF
+printf 'instance-id: tasmotamatter-ci\nlocal-hostname: tasmotamatter\n' > "$WORK/meta-data"
+sudo cp "$WORK/user-data" "$WORK/meta-data" "$MNT/"
+sudo touch "$MNT/ssh"
+sync
 umount_p1
 
 echo "== Extract the arm64 kernel from the boot partition =="
@@ -211,7 +234,17 @@ echo "== Remove the simulated Imager provisioning from the boot partition =="
 sudo losetup -d "$LOOP" || true
 LOOP=$(sudo losetup -Pf --show "$DISK")
 mount_p1
-sudo rm -f "$MNT/userconf.txt" "$MNT/ssh"
+sudo rm -f "$MNT/ssh"
+# Restore the image's original cloud-init placeholders; if it shipped none,
+# remove the ones we wrote so the image is unprovisioned.
+if [ -n "$(ls -A "$WORK/bootorig" 2>/dev/null)" ]; then
+    for f in user-data meta-data network-config; do
+        [ -f "$WORK/bootorig/$f" ] && sudo cp "$WORK/bootorig/$f" "$MNT/$f"
+    done
+else
+    sudo rm -f "$MNT/user-data" "$MNT/meta-data"
+fi
+sync
 umount_p1
 sudo mount "${LOOP}p2" "$MNT"
 sudo truncate -s 0 "$MNT/etc/machine-id"   # host-side safety net
