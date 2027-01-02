@@ -42,7 +42,17 @@ chmod 0600 "$STACK/mosquitto/passwd"
 if [ ! -f "$STACK/.env" ]; then
     IP=$(ip -4 -o addr show scope global | awk '{split($4, address, "/"); print address[1]; exit}')
     [ -n "$IP" ] || { echo "No network address detected; retry first boot after connecting." >&2; exit 1; }
-    random_password() { tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 24; }
+    # Pipe-free on purpose: "tr < /dev/urandom | head -c 24" makes tr die of
+    # SIGPIPE, which fails the pipeline under pipefail and aborts provisioning.
+    random_password() {
+        if command -v openssl >/dev/null 2>&1; then
+            openssl rand -hex 12    # 24 characters, 96 bits of entropy
+        else
+            local out=''
+            while [ "${#out}" -lt 24 ]; do out+="$RANDOM"; done
+            printf '%s' "${out:0:24}"
+        fi
+    }
     umask 077
     cat > "$STACK/.env" <<EOF
 # Seeded by first boot on $(date -u +%FT%TZ). Credentials were shown once in

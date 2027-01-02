@@ -196,7 +196,12 @@ mkdir -p /usr/local/lib/tasmotamatter
 cp -r /tmp/raspberry /usr/local/lib/tasmotamatter/raspberry
 install -m 0644 /usr/local/lib/tasmotamatter/raspberry/scripts/tasmotamatter-firstboot.service /etc/systemd/system/
 systemctl daemon-reload
-systemctl enable --now tasmotamatter-firstboot.service
+if ! systemctl enable --now tasmotamatter-firstboot.service; then
+    echo "---- first-boot unit failed; dumping logs ----"
+    systemctl status -l --no-pager tasmotamatter-firstboot.service || true
+    journalctl -u tasmotamatter-firstboot.service --no-pager -n 200 || true
+    exit 1
+fi
 PROVISION
 
 for _ in $(seq 1 240); do   # up to 2 hours for apt + docker pulls under emulation
