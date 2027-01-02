@@ -207,16 +207,29 @@ same session security as the maintenance page.
   build or a private registry image (for example
   `registry.example.com/user/tasmotamatter:tag`); a general container manager
   is out of scope.
+- **System**: host health summary (CPU load, memory and disk usage, uptime),
+  an OS package update indicator (*Check for OS updates*) and *Update OS now*
+  which runs `apt-get upgrade` on the host in the background (log:
+  `/var/log/tasmotamatter-apt.log`).
+- **Containers**: the compose-managed containers of the stack (bridge,
+  broker, Caddy — plus anything added via the image override) with state and
+  resource usage (CPU, memory), and start/stop/restart buttons per container.
+- **Logs**: a read-only, size-bounded tail of `docker compose logs` with a
+  service selector and manual or automatic refresh. Only the last 200 lines
+  (max 64 KiB) are fetched per request, so the page stays light on the Pi.
 
 ### Trust boundary
 
 The bridge container is unprivileged, but the Pi page can control the host:
-SSH, the broker, Docker and systemd timers. It does so through a small root
-daemon (`pi-helper`, a fixed command whitelist on a unix socket) — no
-arbitrary commands are executed and credentials are write-only. Consequence:
-**anyone who can sign in to the web interface effectively has root control of
-the Pi.** Use strong credentials, HTTPS only, and a trusted network. The
-helper, its whitelist and the socket permissions are documented in
+SSH, the broker, Docker (including starting/stopping containers and updating
+the application image) **and the operating system itself** (`apt-get
+upgrade`). It does so through a small root daemon (`pi-helper`, a fixed
+command whitelist on a unix socket) — no arbitrary commands are executed, no
+Docker socket access is granted to the container, and credentials are
+write-only. Consequence: **anyone who can sign in to the web interface
+effectively has root control of the Pi, including OS-level updates.** Use
+strong credentials, HTTPS only, and a trusted network. The helper, its
+whitelist and the socket permissions are documented in
 [`scripts/pi-helper.py`](scripts/pi-helper.py).
 
 ## Updating

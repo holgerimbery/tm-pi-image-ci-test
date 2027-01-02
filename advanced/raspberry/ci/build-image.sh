@@ -216,7 +216,7 @@ truncate -s 0 /etc/machine-id
 rm -f /var/lib/dbus/machine-id
 pkill -u "$SUDO_USER" 2>/dev/null || true
 userdel -r -f "$SUDO_USER" 2>/dev/null || true
-rm -rf /home/"$SUDO_USER" /root/.ssh /tmp/raspberry /var/log/tasmotamatter-update.log
+rm -rf /home/"$SUDO_USER" /root/.ssh /tmp/raspberry /var/log/tasmotamatter-update.log /var/log/tasmotamatter-apt.log
 find /root /home -name '.*history' -delete 2>/dev/null || true
 rm -rf /var/log/journal
 systemctl daemon-reload

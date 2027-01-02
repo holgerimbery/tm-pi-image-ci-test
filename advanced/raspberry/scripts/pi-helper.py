@@ -14,6 +14,7 @@ import json
 import os
 import pwd
 import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -23,11 +24,15 @@ ENV_FILE = os.path.join(STACK, ".env")
 MOSQUITTO_DIR = os.path.join(STACK, "mosquitto")
 SOCKET_PATH = os.environ.get("PI_HELPER_SOCKET", "/run/tasmotamatter/helper.sock")
 UPDATE_LOG = "/var/log/tasmotamatter-update.log"
+APT_LOG = "/var/log/tasmotamatter-apt.log"
 UPDATE_SCRIPT = "/usr/local/lib/tasmotamatter/update.sh"
 DEFAULT_IMAGE = "holgerimbery/tasmotamatter:latest"
 ENV_KEYS = {"MQTT_BROKER_URL", "MQTT_USERNAME", "MQTT_PASSWORD", "TASMOTAMATTER_IMAGE"}
 BROKER_URL_RE = re.compile(r"^mqtts?://[A-Za-z0-9._~%-]+(:\d{1,5})?(/\S*)?$")
 IMAGE_RE = re.compile(r"^[a-z0-9]+(?:[._/-][a-z0-9]+)*(:[A-Za-z0-9][A-Za-z0-9._-]*)?$", re.IGNORECASE)
+SERVICE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+LOG_TAIL_LINES = 200
+LOG_MAX_BYTES = 65536
 
 
 def run(*args, **kwargs):
@@ -145,6 +150,116 @@ def image_reference():
     return read_env().get("TASMOTAMATTER_IMAGE") or DEFAULT_IMAGE
 
 
+def compose_services():
+    result = compose("config", "--services")
+    return [line.strip() for line in result.stdout.splitlines() if line.strip()]
+
+
+def host_health():
+    memory = {}
+    with open("/proc/meminfo", encoding="utf-8") as handle:
+        for line in handle:
+            key, _, rest = line.partition(":")
+            if key in ("MemTotal", "MemAvailable"):
+                memory[key] = int(rest.split()[0])  # kB
+    load = os.getloadavg()
+    disk = shutil.disk_usage("/")
+    uptime = None
+    try:
+        with open("/proc/uptime", encoding="utf-8") as handle:
+            uptime = round(float(handle.read().split()[0]))
+    except (OSError, ValueError):
+        pass
+    total = memory.get("MemTotal", 0)
+    available = memory.get("MemAvailable", 0)
+    return {
+        "ok": True,
+        "health": {
+            "load": [round(value, 2) for value in load],
+            "memTotalKb": total,
+            "memAvailableKb": available,
+            "memUsedPercent": round(100 * (total - available) / total, 1) if total else None,
+            "diskTotalBytes": disk.total,
+            "diskUsedBytes": disk.used,
+            "diskUsedPercent": round(100 * disk.used / disk.total, 1) if disk.total else None,
+            "uptimeSeconds": uptime,
+        },
+    }
+
+
+def apt_check():
+    run("apt-get", "update", "-qq")
+    result = subprocess.run(["apt", "list", "--upgradable"], capture_output=True, text=True)
+    packages = [line for line in result.stdout.splitlines()
+                if line and not line.startswith("Listing") and "[upgradable" in line]
+    return {"ok": True, "upgradable": len(packages), "packages": [line.split("/")[0] for line in packages[:50]]}
+
+
+def apt_update():
+    # Runs in the background like the image update: apt can take a while.
+    subprocess.Popen(["/bin/sh", "-c", f"sleep 1; DEBIAN_FRONTEND=noninteractive "
+                         f"apt-get upgrade -y >>{APT_LOG} 2>&1"],
+                     start_new_session=True)
+    return {"ok": True, "message": "The OS update is running in the background."}
+
+
+def container_list():
+    result = subprocess.run(["docker", "compose", "--project-directory", STACK,
+                             "-f", os.path.join(STACK, "docker-compose.yml"),
+                             "--env-file", ENV_FILE, "ps", "--all", "--format", "json"],
+                            capture_output=True, text=True)
+    try:
+        entries = json.loads(result.stdout or "[]")
+    except json.JSONDecodeError:
+        entries = []
+    usage = {}
+    stats = subprocess.run(["docker", "stats", "--no-stream", "--format", "{{json .}}"],
+                           capture_output=True, text=True)
+    for line in stats.stdout.splitlines():
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        usage[row.get("Name")] = {"cpus": row.get("CPUPerc"), "memUsage": row.get("MemUsage"),
+                                  "memPercent": row.get("MemPerc")}
+    services = set(compose_services())
+    containers = []
+    for entry in entries:
+        name = entry.get("Name") or ""
+        service = entry.get("Service") or ""
+        if service not in services and name in services:
+            service = name
+        containers.append({
+            "service": service or None,
+            "name": name,
+            "state": entry.get("State"),
+            "status": entry.get("Status"),
+            "usage": usage.get(name),
+        })
+    return {"ok": True, "containers": containers}
+
+
+def container_action(operation, service):
+    if operation not in ("start", "stop", "restart"):
+        raise ValueError("Unknown container action.")
+    if not SERVICE_RE.match(service) or service not in compose_services():
+        raise ValueError("Unknown container.")
+    compose(operation, service)
+    return {"ok": True}
+
+
+def stack_logs(service):
+    if not SERVICE_RE.match(service):
+        raise ValueError("Unknown service.")
+    services = compose_services()
+    if service not in services:
+        raise ValueError("Unknown service.")
+    result = compose("logs", "--no-color", "--tail", str(LOG_TAIL_LINES), service)
+    # docker compose writes log output to stdout and stderr; keep both, bounded.
+    text = "\n".join(line for line in (result.stdout + result.stderr).splitlines())[-LOG_MAX_BYTES:]
+    return {"ok": True, "service": service, "lines": text.splitlines()}
+
+
 def status():
     user = ssh_user()
     return {
@@ -229,6 +344,22 @@ def handle(command):
         else:
             raise ValueError("Unknown automatic update action.")
         return {"ok": True}
+    if action == "health":
+        return host_health()
+    if action == "apt":
+        operation = command.get("action")
+        if operation == "check":
+            return apt_check()
+        if operation == "update":
+            return apt_update()
+        raise ValueError("Unknown apt action.")
+    if action == "container":
+        operation = command.get("action")
+        if operation == "list":
+            return container_list()
+        return container_action(operation, str(command.get("service", "")))
+    if action == "logs":
+        return stack_logs(str(command.get("service", "")))
     raise ValueError("Unknown request.")
 
 
