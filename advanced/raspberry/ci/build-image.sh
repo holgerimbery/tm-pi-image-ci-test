@@ -166,11 +166,25 @@ $SSH "$VM_USER@127.0.0.1" true 2>/dev/null || fail "SSH did not come up in time"
 echo "SSH is up."
 
 echo "== Install the CI kernel's modules in the VM =="
+ls -lh "$WORK/modules.tar.gz"
+tar -tzf "$WORK/modules.tar.gz" | head -n 3 || true   # head closes the pipe; ignore SIGPIPE
 $SCP "$WORK/modules.tar.gz" "$VM_USER@127.0.0.1:/tmp/" >/dev/null
 # Extract under /usr on usr-merged rootfs: the tarball's "lib" directory entry
 # would otherwise replace the /lib -> usr/lib symlink and break the dynamic
 # loader (sudo and friends stop executing).
-$SSH "$VM_USER@127.0.0.1" "if [ -L /lib ]; then sudo tar -xzf /tmp/modules.tar.gz -C /usr; else sudo tar -xzf /tmp/modules.tar.gz -C /; fi && sudo depmod '$KVER' && rm -f /tmp/modules.tar.gz"
+$SSH "$VM_USER@127.0.0.1" "
+    set -e
+    if [ -L /lib ]; then DEST=/usr; else DEST=/; fi
+    echo \"extracting to \$DEST\"
+    sudo tar -xzf /tmp/modules.tar.gz -C \"\$DEST\"
+    echo \"/lib readlink: \$(readlink /lib || echo none)\"
+    sudo ls /lib/modules/ || true
+    sudo ls \"\$DEST/lib/modules/\" || true
+    test -d /lib/modules/$KVER || { echo \"MISSING /lib/modules/$KVER\"; exit 1; }
+    sudo depmod $KVER
+    rm -f /tmp/modules.tar.gz
+    echo modules-installed
+"
 
 echo "== Run the real first-boot provisioning on the device =="
 $SCP -r "$PWD/advanced/raspberry" "$VM_USER@127.0.0.1:/tmp/raspberry" >/dev/null
