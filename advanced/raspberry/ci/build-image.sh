@@ -134,7 +134,9 @@ done
 make -C "$SRC" ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig >/dev/null
 make -C "$SRC" ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -j"$(nproc)" Image modules
 # kernelversion output can carry "make: Entering/Leaving directory" lines; keep just the version.
-KVER=$(make -C "$SRC" ARCH=arm64 kernelversion 2>/dev/null | grep -E '^[0-9]' | tail -n 1)
+# kernelrelease (not kernelversion) includes the localversion suffix from the
+# shipped config (e.g. 6.18.71-v8+), which is the actual module directory name.
+KVER=$(make -C "$SRC" ARCH=arm64 -s kernelrelease 2>/dev/null | grep -E '^[0-9]' | tail -n 1)
 [ -n "$KVER" ] || fail "could not determine the custom kernel release"
 echo "Custom kernel release: $KVER"
 
